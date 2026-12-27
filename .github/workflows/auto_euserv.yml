@@ -3,6 +3,7 @@ name: Auto EUserv
 on:
   schedule:
     - cron: "27 4 18 * *" # 每月18号 北京时间 12:27
+    - cron: "27 4 25 * *" # 每月25号 北京时间 12:27（兜底：18号那趟未续上时补跑）
   workflow_dispatch:
 
 jobs:
