@@ -7,6 +7,9 @@ import re
 import json
 import time
 import base64
+import sys
+import tempfile
+import certifi
 import requests
 from bs4 import BeautifulSoup
 from typing import Optional
@@ -40,6 +43,31 @@ COMMON_HEADERS = {
 
 desp = ""
 
+# --- EUserv 证书链修复（2026-12-27）---
+# support.euserv.com 的证书链不完整：服务器只发叶子证书，缺两张中间证书
+#（Let's Encrypt YR2 与 Root YR）。浏览器会经 AIA 自动补全，requests 不会，
+# 所以默认 CA 包报 "unable to get local issuer certificate"，登录一步就失败
+#（2026-12-18 #36 与 2026-12-27 #37 两次运行都栽在这里）。
+# 修复：把缺失的中间证书（euserv-intermediate.pem，随仓库提交）追加到 certifi
+# 的 CA 包后面，验证保持开启，不用 verify=False。
+_INTERMEDIATE_PEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "euserv-intermediate.pem")
+_CA_BUNDLE = None
+
+def get_ca_bundle():
+    """返回 certifi CA 包 + EUserv 中间证书的合并包路径（带缓存）"""
+    global _CA_BUNDLE
+    if _CA_BUNDLE is not None:
+        return _CA_BUNDLE
+    with open(certifi.where(), "rb") as f:
+        data = f.read()
+    with open(_INTERMEDIATE_PEM, "rb") as f:
+        data += b"\n" + f.read()
+    fd, path = tempfile.mkstemp(prefix="euserv-ca-bundle-", suffix=".pem")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    _CA_BUNDLE = path
+    return path
+
 def log(info: str):
     print(info)
     global desp
@@ -69,6 +97,7 @@ def login(username, password):
     url = "https://support.euserv.com/index.iphp"
     captcha_image_url = "https://support.euserv.com/securimage_show.php"
     session = requests.Session()
+    session.verify = get_ca_bundle()
     session.headers.update(COMMON_HEADERS)
     
     try:
@@ -221,20 +250,29 @@ def renew(sess_id, session, password, order_id):
     return False
 
 def main_handler(event, context):
+    # 任一账号登录失败或任一续期失败都算整体失败，退出码 1，
+    # 否则 GitHub 会把失败误判为成功（2026-12-18 #36 与 12-27 #37 的教训）。
+    failed = False
     if not USERNAME or not PASSWORD:
         log("未找到账号配置，请检查 GitHub Secrets")
-        return
-    
+        sys.exit(1)
+
     user_list = USERNAME.strip().split()
     passwd_list = PASSWORD.strip().split()
-    
+
     for i in range(len(user_list)):
         log(f"--- 账号: {user_list[i]} ---")
         sessid, s = login(user_list[i], passwd_list[i])
-        if sessid == "-1": continue
-        
+        if sessid == "-1":
+            log(f"❌ {user_list[i]} 登录失败，跳过该账号")
+            failed = True
+            continue
+
         servers = get_servers(sessid, s)
         log(f"检测到 {len(servers)} 个 VPS 订单")
+        if not servers:
+            log("❌ 登录成功但未取到任何订单，视为失败")
+            failed = True
         for k, can_renew in servers.items():
             if can_renew:
                 log(f"🚀 正在续期 ServerID: {k}...")
@@ -242,6 +280,7 @@ def main_handler(event, context):
                     log(f"✅ {k} 续期指令执行成功")
                 else:
                     log(f"❌ {k} 续期指令执行失败")
+                    failed = True
             else:
                 log(f"ℹ️ {k} 目前无需续期")
         time.sleep(5)
@@ -255,6 +294,8 @@ def main_handler(event, context):
                           timeout=10)
         except Exception as e:
             print(f"TG 发送失败: {e}")
+
+    sys.exit(1 if failed else 0)
 
 if __name__ == "__main__":
     main_handler(None, None)
